@@ -26,7 +26,7 @@ async function fetchBountyDetail(id: string): Promise<BountyDetailData | null> {
     if (!bounty) return null;
 
     const detail = await loadBountyDetail(db, bounty);
-    const { status, submissions, submissionCount: total, winner, payments, payout } = detail;
+    const { status, submissions, submissionCount: total, winner, payments, payout, unreadPayouts } = detail;
 
     // Enrich with display names for every actor on the page (poster + all
     // submitters). Dedupe so we don't look up the same address twice.
@@ -63,6 +63,7 @@ async function fetchBountyDetail(id: string): Promise<BountyDetailData | null> {
       ...(winner && { winner }),
       ...(payout && { payout }),
       ...(payments && { payments }),
+      ...(unreadPayouts && { unreadPayouts }),
       agentNames,
     };
   } catch {
