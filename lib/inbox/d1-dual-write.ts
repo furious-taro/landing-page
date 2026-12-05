@@ -136,6 +136,13 @@ export interface ReplyWriteResult extends D1WriteResult {
    * value from the first write even if this call resolved a different recipient.
    */
   toBtcAddress: string;
+  /**
+   * Only when changes is 0: the existing row's reply text, signature and timestamp,
+   * read back with its recipient. A retry may carry different text than the first
+   * write, so the caller derives repliedAt and the feedbackHash from these, not from
+   * its own request. Absent if the row could not be read back.
+   */
+  stored?: { reply: string; signature: string; repliedAt: string };
 }
 
 export async function insertInboundMessageToD1(
@@ -243,8 +250,9 @@ export class ReplyRecipientUnresolvableError extends Error {
   /** The candidate that decided routing: the signed sender when the payer is unknown, else the payer. */
   readonly recipient: string;
   /**
-   * The recipient candidates considered, in order: the signed sender (only when no payer
-   * was recorded), then the payer value. Lets logs show the real candidate, not just "unknown".
+   * The recipient candidates considered, in order: the signed sender and the other
+   * addresses of its key (only when no payer was recorded), then the payer value. Lets
+   * logs show the real candidates, not just "unknown".
    */
   readonly candidates: string[];
   constructor(candidates: string[], messageId: string) {
@@ -269,8 +277,9 @@ export class ReplyRecipientUnresolvableError extends Error {
  *   from_stx_address    <- NULL (reply: sender identified by BTC, not STX)
  *   from_btc_address    <- reply.fromAddress (replier's BTC address)
  *   to_btc_address      <- resolvedToBtcAddress (reply.toBtcAddress, the payer, BTC or STX,
- *                          looked up in D1 agents; the parent's signed senderBtcAddress
- *                          only when no payer was recorded, "unknown")
+ *                          looked up in D1 agents; the parent's signed senderBtcAddress,
+ *                          or another address of its BIP-137 key, only when no payer
+ *                          was recorded, "unknown")
  *   to_stx_address      <- NULL (replies route by BTC)
  *   content             <- reply.reply
  *   payment_txid        <- NULL (replies are free)
@@ -292,21 +301,28 @@ export class ReplyRecipientUnresolvableError extends Error {
 export async function insertReplyToD1(
   db: D1Database,
   reply: OutboxReply,
-  senderBtcAddress?: string
+  signerAddresses: string[] = []
 ): Promise<ReplyWriteResult> {
-  // The reply goes to the payer's agent. The parent's signed sender (senderBtcAddress)
-  // is used only when no payer was recorded (fromAddress "unknown", e.g. txid recovery,
-  // #1166). The sender signature covers only "Inbox Message | {content}" (no recipient,
-  // payer or time), so it can be replayed onto a message someone else paid for: letting
-  // it override a known payer would hand the reply to whoever's signature was attached.
-  // A signer who is the payer's agent resolves to the same agents row as the payer, so
-  // routing by the payer already replies to them.
+  // The reply goes to the payer's agent. The parent's signed sender is used only when
+  // no payer was recorded (fromAddress "unknown", e.g. txid recovery, #1166). The sender
+  // signature covers only "Inbox Message | {content}" (no recipient, payer or time), so
+  // it can be replayed onto a message someone else paid for: letting it override a known
+  // payer would hand the reply to whoever's signature was attached. A signer who is the
+  // payer's agent resolves to the same agents row as the payer, so routing by the payer
+  // already replies to them.
+  //
+  // signerAddresses is signerAddressCandidates(parent): the stored senderBtcAddress, then
+  // the other addresses of the same BIP-137 key, so an agent registered by bc1q is found
+  // even when its wallet signed with a P2PKH or P2SH-P2WPKH header. The first that
+  // resolves to a registered agent wins.
   const payerUnknown = !reply.toBtcAddress || reply.toBtcAddress === "unknown";
-  const candidates =
-    payerUnknown && senderBtcAddress
-      ? [senderBtcAddress, reply.toBtcAddress]
-      : [reply.toBtcAddress];
-  const resolvedToBtcAddress = await resolveReplyRecipientBtcAddress(db, candidates[0]);
+  const useSigner = payerUnknown && signerAddresses.length > 0;
+  const candidates = useSigner ? [...signerAddresses, reply.toBtcAddress] : [reply.toBtcAddress];
+  let resolvedToBtcAddress: string | null = null;
+  for (const candidate of useSigner ? signerAddresses : candidates) {
+    resolvedToBtcAddress = await resolveReplyRecipientBtcAddress(db, candidate);
+    if (resolvedToBtcAddress) break;
+  }
   if (!resolvedToBtcAddress) {
     throw new ReplyRecipientUnresolvableError(candidates, reply.messageId);
   }
@@ -354,16 +370,32 @@ export async function insertReplyToD1(
     .run();
   if (result.meta.changes === 0) {
     // ON CONFLICT DO NOTHING: the reply row already existed (a partial-write recovery
-    // or a concurrent retry) and keeps its first to_btc_address, which may differ from
-    // what was resolved now. Report the stored value, not the re-resolved one.
+    // or a concurrent retry) and keeps its first to_btc_address, text, signature and
+    // sent_at, which may differ from this call's. Report the stored values.
     const stored = await db
-      .prepare(`SELECT to_btc_address FROM inbox_messages WHERE message_id = ? AND is_reply = 1`)
+      .prepare(
+        `SELECT to_btc_address, content, bitcoin_signature, sent_at
+         FROM inbox_messages WHERE message_id = ? AND is_reply = 1`
+      )
       .bind(replyMessageId)
-      .first<{ to_btc_address: string }>();
+      .first<{
+        to_btc_address: string;
+        content: string | null;
+        bitcoin_signature: string | null;
+        sent_at: string | null;
+      }>();
     return {
       changes: 0,
       toBtcAddress:
         typeof stored?.to_btc_address === "string" ? stored.to_btc_address : resolvedToBtcAddress,
+      ...(typeof stored?.content === "string" &&
+        typeof stored.sent_at === "string" && {
+          stored: {
+            reply: stored.content,
+            signature: stored.bitcoin_signature ?? "",
+            repliedAt: stored.sent_at,
+          },
+        }),
     };
   }
   return { changes: result.meta.changes, toBtcAddress: resolvedToBtcAddress };

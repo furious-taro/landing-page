@@ -18,6 +18,7 @@ import {
   updateMessageStateD1,
   markMessageReadIfUnread,
 } from "@/lib/inbox/d1-dual-write";
+import { signerAddressCandidates } from "@/lib/inbox/signer-addresses";
 import { bumpSentStats, decrementUnreadStats } from "@/lib/inbox/stats";
 import {
   listOutboxRepliesFromD1,
@@ -452,9 +453,10 @@ export async function POST(
   // recipient that is not a registered agent returns 422 (retrying cannot help).
   // Note: insertReplyToD1 resolves the recipient through the D1 agents table (the
   // target of the to_btc_address FK) before inserting: outboxReply.toBtcAddress (the
-  // payer, may be STX), or the parent's signed senderBtcAddress only when no payer was
-  // recorded ("unknown") (#1166). The sender signature is replayable, so it never
-  // overrides a known payer.
+  // payer, may be STX), or the parent's signed sender only when no payer was recorded
+  // ("unknown") (#1166). The sender signature is replayable, so it never overrides a
+  // known payer. The signer is tried as senderBtcAddress, then as the other addresses
+  // of its BIP-137 key (signerAddressCandidates), so the header type does not matter.
   // That lookup also runs on the partial-write recovery path (isRecovery). It cannot
   // refuse a recovery whose first attempt succeeded: no code path deletes D1 `agents`
   // rows (admin delete-agent clears KV only), and the FK keeps a stored reply's
@@ -465,9 +467,9 @@ export async function POST(
   // committed, so the parent state update is best-effort metadata (the reply
   // content itself is durable). This matches the prior fire-and-forget pattern
   // for the parent state update.
-  let replyInsertResult: { changes: number; toBtcAddress: string };
+  let replyInsertResult: Awaited<ReturnType<typeof insertReplyToD1>>;
   try {
-    replyInsertResult = await insertReplyToD1(db, outboxReply, message.senderBtcAddress);
+    replyInsertResult = await insertReplyToD1(db, outboxReply, signerAddressCandidates(message));
   } catch (err) {
     // The original sender is not a registered agent, so it has no BTC address to
     // deliver a reply to (to_btc_address is NOT NULL + FK to agents). Retrying cannot
@@ -476,22 +478,24 @@ export async function POST(
       const unresolved = err as Error & { recipient?: string; candidates?: string[] };
       logger.warn("outbox.reply_recipient_unregistered", {
         messageId: outboxReply.messageId,
-        recipient: unresolved.recipient ?? outboxReply.toBtcAddress,
+        recipient: unresolved.recipient || outboxReply.toBtcAddress,
         candidates: unresolved.candidates ?? [outboxReply.toBtcAddress],
         ...(message.senderBtcAddress && { senderBtcAddress: message.senderBtcAddress }),
       });
-      // Neither a signed sender nor a payer address was recorded ("unknown"):
-      // registration cannot make this reply resolvable, so do not suggest that a
-      // later retry can work.
-      const senderUnknown =
-        !message.senderBtcAddress &&
-        (!outboxReply.toBtcAddress || outboxReply.toBtcAddress === "unknown");
+      const payerUnknown =
+        !outboxReply.toBtcAddress || outboxReply.toBtcAddress === "unknown";
+      // Name the party that decided routing: the payer when one was recorded (a signed
+      // sender is not used then, even if registered), else the signer. With neither,
+      // registration cannot make this reply resolvable, so do not suggest a retry.
+      const unregisteredMessage = !payerUnknown
+        ? "The wallet that paid for this message does not belong to a registered agent, so it cannot receive replies. Do not retry unless the payer registers."
+        : message.senderBtcAddress
+          ? "The signer of this message (senderBtcAddress) is not a registered agent, so it cannot receive replies. Do not retry unless the signer registers."
+          : "No sender or payer address was recorded for this message, so the reply cannot be delivered. Do not retry.";
       return NextResponse.json(
         {
           error: "reply_recipient_unregistered",
-          message: senderUnknown
-            ? "No sender or payer address was recorded for this message, so the reply cannot be delivered. Do not retry."
-            : "The sender of this message is not a registered agent, so it cannot receive replies. Do not retry unless the sender registers.",
+          message: unregisteredMessage,
           messageId: outboxReply.messageId,
           retryable: false,
         },
@@ -517,9 +521,15 @@ export async function POST(
   // these are metadata-only updates.
   const wasUnread = !message.readAt;
 
+  // The reply as stored. On ON CONFLICT DO NOTHING (changes 0) the row already held a
+  // reply, possibly with other text (a concurrent retry, or recovery of a partial
+  // write): replied_at, the 201 body and the feedbackHash describe that stored reply,
+  // not this request's text.
+  const storedReply = replyInsertResult.stored ?? { reply, signature, repliedAt: now };
+
   // Always stamp replied_at on the parent.
   ctx.waitUntil(
-    updateMessageStateD1(db, messageId, { repliedAt: now }).catch((err) =>
+    updateMessageStateD1(db, messageId, { repliedAt: storedReply.repliedAt }).catch((err) =>
       logger.error("outbox.d1_parent_state_failed", {
         messageId,
         error: String(err),
@@ -562,7 +572,9 @@ export async function POST(
   }
 
   // Generate reputationPayload (ERC-8004 feedbackHash) using Web Crypto API
-  const hashData = new TextEncoder().encode(`${messageId}${reply}${signature}`);
+  const hashData = new TextEncoder().encode(
+    `${messageId}${storedReply.reply}${storedReply.signature}`
+  );
   const hashBuffer = await crypto.subtle.digest("SHA-256", hashData);
   const feedbackHash = Array.from(new Uint8Array(hashBuffer))
     .map((b) => b.toString(16).padStart(2, "0"))
@@ -592,7 +604,7 @@ export async function POST(
         messageId,
         fromAddress: outboxReply.fromAddress,
         toBtcAddress: replyInsertResult.toBtcAddress,
-        repliedAt: now,
+        repliedAt: storedReply.repliedAt,
       },
       reputationPayload,
       ...(isRecovery && { recovered: true }),
