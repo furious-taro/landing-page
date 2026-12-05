@@ -104,6 +104,24 @@ describe("loadBountyDetail: a partly read team payout (#1165)", () => {
     expect(detail.unreadPayouts).toBeUndefined();
   });
 
+  it("fails closed when the markers cannot be read: no payments, flagged, rest of the detail intact", async () => {
+    listSubmissionsMock.mockResolvedValue({
+      submissions: [winningEntry([member(LEAD_BTC, LEAD_STX, TXID), member(PARTNER_BTC, PARTNER_STX)])],
+      total: 1,
+    });
+    listUnreadPayoutsMock.mockRejectedValue(new Error("D1_ERROR: no such table: bounty_unread_payouts"));
+
+    const detail = await loadBountyDetail(DB, acceptedBounty());
+
+    expect(detail.status).toBe("winner-announced");
+    expect(detail.winner?.submissionId).toBe(SUBMISSION_ID);
+    expect(detail.payout?.unpaid.map((u) => u.btcAddress)).toEqual([PARTNER_BTC]);
+    expect(detail.payments).toEqual([]);
+    expect(detail.payment).toBeUndefined();
+    expect(detail.paymentsUnavailable).toBe(true);
+    expect(detail.unreadPayouts).toBeUndefined();
+  });
+
   it("does not read the markers when nobody is left unpaid", async () => {
     listSubmissionsMock.mockResolvedValue({
       submissions: [winningEntry([member(LEAD_BTC, LEAD_STX, TXID), member(PARTNER_BTC, PARTNER_STX, "0xother")])],

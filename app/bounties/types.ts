@@ -37,6 +37,8 @@ export interface BountyDetailData {
   payment?: import("@/lib/bounty").BountyPaymentHint;
   /** Payout txids /paid could not read to the end; `payments` is empty meanwhile (#1165). */
   unreadPayouts?: import("@/lib/bounty").UnreadPayout[];
+  /** The unread-payout markers could not be read; `payments` is empty meanwhile. */
+  paymentsUnavailable?: true;
   /**
    * Map of BTC address → registered display name for every actor on the
    * page (poster, winner, every submitter). Addresses without a known

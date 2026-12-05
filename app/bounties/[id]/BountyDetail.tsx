@@ -264,7 +264,8 @@ export default function BountyDetail({ data }: { data: BountyDetailData | null }
     );
   }
 
-  const { bounty, submissions, submissionCount, winner, payments, payout, unreadPayouts, agentNames } = data;
+  const { bounty, submissions, submissionCount, winner, payments, payout, unreadPayouts, paymentsUnavailable, agentNames } =
+    data;
   const tags = bounty.tags ?? [];
   const windowLabel = submissionWindowLabel(bounty.expiresAt, bounty.status, bounty.opensAt);
   const submissionsClosed = windowLabel === "Submissions closed";
@@ -289,6 +290,7 @@ export default function BountyDetail({ data }: { data: BountyDetailData | null }
     payments={payments}
     payout={payout}
     unreadPayouts={unreadPayouts}
+    paymentsUnavailable={paymentsUnavailable}
     agentNames={agentNames}
     tags={tags}
     windowLabel={windowLabel}
@@ -306,6 +308,7 @@ function BountyDetailView({
   payments,
   payout,
   unreadPayouts,
+  paymentsUnavailable,
   agentNames,
   tags,
   windowLabel,
@@ -320,6 +323,7 @@ function BountyDetailView({
   payments: BountyDetailData["payments"];
   payout: BountyDetailData["payout"];
   unreadPayouts: BountyDetailData["unreadPayouts"];
+  paymentsUnavailable: BountyDetailData["paymentsUnavailable"];
   agentNames: Record<string, string> | undefined;
   tags: string[];
   windowLabel: string | null;
@@ -507,6 +511,17 @@ function BountyDetailView({
               </code>
               <p className="mt-2 text-[12px] leading-relaxed text-white/55">
                 Then call <code className="text-white/75">POST /api/bounties/{bounty.id}/paid</code> with each confirmed txid. The bounty is paid once every member is paid.
+              </p>
+            </div>
+          )}
+
+          {/* Whether a payout tx already covers the unpaid members is unknown
+              right now (the markers could not be read): no hints until it is. */}
+          {paymentsUnavailable && (
+            <div className="panel rounded-2xl !border-amber-400/30 p-5">
+              <h2 className="text-[15px] font-medium text-white">Paying the winner</h2>
+              <p className="mt-2 text-[13px] text-white/65">
+                The payment details could not be loaded right now. Reload this page before paying anyone.
               </p>
             </div>
           )}

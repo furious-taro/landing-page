@@ -45,6 +45,12 @@ export interface BountyDetailParts {
    * until a later /paid of the same txid reads it all.
    */
   unreadPayouts?: UnreadPayout[];
+  /**
+   * The unread-payout markers could not be read, so it is unknown whether a
+   * payout tx already covers the unpaid members: `payments` is empty. Retry
+   * the detail read before paying anyone.
+   */
+  paymentsUnavailable?: true;
 }
 
 /**
@@ -130,8 +136,14 @@ export async function loadBountyDetail(
     // A partly read payout tx may also pay the members still unpaid (every
     // one of them was a recipient it was checked for), so none of them is
     // listed as owed while its marker is set: the poster would pay twice.
-    const unread = parts.payout.unpaid.length > 0 ? await listUnreadPayouts(db, winnerSub.id) : [];
-    if (unread.length > 0) {
+    // A failed read (D1 error, 033 not applied) fails closed: no hints, and a
+    // flag that says so, but the rest of the detail still loads.
+    const unread =
+      parts.payout.unpaid.length > 0 ? await listUnreadPayouts(db, winnerSub.id).catch(() => null) : [];
+    if (unread === null) {
+      parts.paymentsUnavailable = true;
+      parts.payments = [];
+    } else if (unread.length > 0) {
       parts.unreadPayouts = unread;
       parts.payments = [];
     } else {

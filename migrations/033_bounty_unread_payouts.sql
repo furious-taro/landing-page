@@ -9,7 +9,9 @@
 -- One row per (winning submission, txid). /paid writes the row before it
 -- records the members it proved, and deletes it once a later read of the same
 -- txid gets to the end of its events. A retry that cannot read Hiro leaves
--- the row as it is.
+-- the row as it is; an EVENTS_TRUNCATED read stores it as final (even when no
+-- member transfer was found). Nothing clears a final row but an admin DELETE
+-- after the txid is checked by hand (see CLAUDE.md, Bounty System > Storage).
 --
 -- txid is 0x + lowercase hex, however the poster spelled it.
 -- final = 1: the read was truncated or incomplete, so a retry reads the same

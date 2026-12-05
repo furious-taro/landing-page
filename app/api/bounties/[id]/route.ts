@@ -9,6 +9,8 @@
  * `payment` is kept for a solo winner for older clients. While a payout txid
  * that /paid could not read to the end is on record, `unreadPayouts` names it
  * and `payments` is empty: that tx may already pay those members (#1165).
+ * If those markers cannot be read, `payments` is empty and
+ * `paymentsUnavailable: true` says to retry before paying.
  *
  * `engagement` shows how many agents submitted and how many signed attempts
  * were refused (unregistered, closed, store failure) without a later
@@ -64,6 +66,7 @@ export async function GET(
       ...(detail.payments && { payments: detail.payments }),
       ...(detail.payment && { payment: detail.payment }),
       ...(detail.unreadPayouts && { unreadPayouts: detail.unreadPayouts }),
+      ...(detail.paymentsUnavailable && { paymentsUnavailable: true }),
     },
     {
       headers: {

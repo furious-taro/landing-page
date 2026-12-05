@@ -649,11 +649,25 @@ describe("POST /api/bounties/[id]/paid: partly read payout marker for the detail
     expect(markPayoutUnreadMock).not.toHaveBeenCalled();
   });
 
-  it("records nothing when the marker cannot be stored", async () => {
+  it("records nothing when the marker cannot be stored, and answers a retryable 503 that says not to pay", async () => {
     verifiedLead("retryable");
     markPayoutUnreadMock.mockRejectedValue(new Error("D1_ERROR: no such table: bounty_unread_payouts"));
     const res = await POST(paidRequest(), { params: Promise.resolve({ id: BOUNTY_ID }) });
-    expect(res.status).toBe(500);
+    expect(res.status).toBe(503);
+    expect(res.headers.get("Retry-After")).toBe("5");
+    const json = (await res.json()) as {
+      code: string;
+      eventsIncomplete?: boolean;
+      retryAfterSeconds?: number;
+      payout: { unpaid: { stxAddress: string }[] };
+      message: string;
+    };
+    expect(json).toMatchObject({ code: "STORE_FAILED", eventsIncomplete: true, retryAfterSeconds: 5 });
+    // Nothing was recorded, so every unpaid member is still listed, with the advice not to pay them.
+    expect(json.payout.unpaid.map((u) => u.stxAddress)).toEqual([WINNER_STX, PARTNER_STX]);
+    expect(json.message).toContain(PARTNER_STX);
+    expect(json.message).toMatch(/Do not pay them again/);
+    expect(json.message).toMatch(/same txid/);
     expect(recordMemberPaymentsMock).not.toHaveBeenCalled();
   });
 
@@ -684,7 +698,7 @@ describe("POST /api/bounties/[id]/paid: partly read payout marker for the detail
     expect(clearPayoutUnreadMock).toHaveBeenCalledWith({}, { submissionId: SUBMISSION_ID, txid: TXID.slice(2) });
   });
 
-  it.each(["RATE_LIMITED", "HIRO_UNREACHABLE", "EVENTS_TRUNCATED", "TX_NOT_FOUND"])(
+  it.each(["RATE_LIMITED", "HIRO_UNREACHABLE", "TX_NOT_FOUND", "TX_NOT_CONFIRMED"])(
     "a retry that cannot read the tx (%s) leaves the marker as it is",
     async (code) => {
       getBountyMock.mockResolvedValue(makeBounty());
@@ -705,5 +719,70 @@ describe("POST /api/bounties/[id]/paid: partly read payout marker for the detail
     const res = await POST(paidRequest(), { params: Promise.resolve({ id: BOUNTY_ID }) });
     expect(res.status).toBe(400);
     expect(clearPayoutUnreadMock).toHaveBeenCalledWith({}, { submissionId: SUBMISSION_ID, txid: TXID });
+  });
+
+  it("a retry that finds the tx truncated for good turns its marker final", async () => {
+    getBountyMock.mockResolvedValue(makeBounty());
+    listMembersMock.mockResolvedValue(new Map([[SUBMISSION_ID, LEAD_PAID]]));
+    verifyPayoutTxidMock.mockResolvedValue({ ok: false, code: "EVENTS_TRUNCATED", message: "too long" });
+    const res = await POST(paidRequest(), { params: Promise.resolve({ id: BOUNTY_ID }) });
+    expect(res.status).toBe(200);
+    expect(markPayoutUnreadMock).toHaveBeenCalledTimes(1);
+    expect(markPayoutUnreadMock.mock.calls[0][1]).toMatchObject({ submissionId: SUBMISSION_ID, txid: TXID, final: true });
+    expect(clearPayoutUnreadMock).not.toHaveBeenCalled();
+    const json = (await res.json()) as { alreadyRecorded: boolean; eventsIncomplete?: boolean; message: string };
+    expect(json.alreadyRecorded).toBe(true);
+    expect(json.eventsIncomplete).toBe(true);
+    expect(json.message).toMatch(/report the txid/);
+  });
+
+  it("a tx cut off before any member transfer is found stores a final marker and still answers EVENTS_TRUNCATED", async () => {
+    getBountyMock.mockResolvedValue(makeBounty());
+    listMembersMock.mockResolvedValue(new Map([[SUBMISSION_ID, TEAM]]));
+    verifyPayoutTxidMock.mockResolvedValue({ ok: false, code: "EVENTS_TRUNCATED", message: "too long" });
+    const res = await POST(paidRequest(TXID.slice(2)), { params: Promise.resolve({ id: BOUNTY_ID }) });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { code: string }).code).toBe("EVENTS_TRUNCATED");
+    expect(markPayoutUnreadMock).toHaveBeenCalledTimes(1);
+    expect(markPayoutUnreadMock.mock.calls[0][1]).toMatchObject({
+      submissionId: SUBMISSION_ID,
+      txid: TXID.slice(2),
+      final: true,
+    });
+    expect(recordMemberPaymentsMock).not.toHaveBeenCalled();
+  });
+
+  it("an EVENTS_TRUNCATED read whose marker cannot be stored answers a retryable 503, not the final 400", async () => {
+    getBountyMock.mockResolvedValue(makeBounty());
+    listMembersMock.mockResolvedValue(new Map([[SUBMISSION_ID, TEAM]]));
+    verifyPayoutTxidMock.mockResolvedValue({ ok: false, code: "EVENTS_TRUNCATED", message: "too long" });
+    markPayoutUnreadMock.mockRejectedValue(new Error("D1_ERROR: database is locked"));
+    const res = await POST(paidRequest(), { params: Promise.resolve({ id: BOUNTY_ID }) });
+    expect(res.status).toBe(503);
+    expect(res.headers.get("Retry-After")).toBe("5");
+    const json = (await res.json()) as { code: string; eventsIncomplete?: boolean; message: string };
+    expect(json.code).toBe("STORE_FAILED");
+    expect(json.eventsIncomplete).toBe(true);
+    expect(json.message).toMatch(/Do not pay them again/);
+  });
+
+  it("a complete read refused as txid_already_redeemed still clears the marker", async () => {
+    verifiedLead();
+    recordMemberPaymentsMock.mockRejectedValue(
+      new Error("D1_ERROR: UNIQUE constraint failed: bounty_submission_members.paid_txid, bounty_submission_members.paid_event_index")
+    );
+    const res = await POST(paidRequest(), { params: Promise.resolve({ id: BOUNTY_ID }) });
+    expect(res.status).toBe(409);
+    expect(clearPayoutUnreadMock).toHaveBeenCalledWith({}, { submissionId: SUBMISSION_ID, txid: TXID });
+  });
+
+  it("a partial read refused as txid_already_redeemed keeps the marker", async () => {
+    verifiedLead("retryable");
+    recordMemberPaymentsMock.mockRejectedValue(
+      new Error("D1_ERROR: UNIQUE constraint failed: bounty_submission_members.paid_txid, bounty_submission_members.paid_event_index")
+    );
+    const res = await POST(paidRequest(), { params: Promise.resolve({ id: BOUNTY_ID }) });
+    expect(res.status).toBe(409);
+    expect(clearPayoutUnreadMock).not.toHaveBeenCalled();
   });
 });
